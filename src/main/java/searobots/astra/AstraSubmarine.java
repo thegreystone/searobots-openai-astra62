@@ -1,0 +1,295 @@
+package searobots.astra;
+
+import java.util.List;
+import se.hirt.searobots.api.MatchConfig;
+import se.hirt.searobots.api.MatchContext;
+import se.hirt.searobots.api.SonarContact;
+import se.hirt.searobots.api.StrategicWaypoint;
+import se.hirt.searobots.api.SubmarineController;
+import se.hirt.searobots.api.SubmarineInput;
+import se.hirt.searobots.api.SubmarineOutput;
+import se.hirt.searobots.api.TerrainMap;
+import se.hirt.searobots.api.TorpedoController;
+import se.hirt.searobots.api.TorpedoLaunchCommand;
+import se.hirt.searobots.api.Vec3;
+import se.hirt.searobots.api.Waypoint;
+
+public final class AstraSubmarine implements SubmarineController {
+    private static final double CIRCUIT_DEPTH = -30;
+    private static final double CIRCUIT_POWER = 0.64;
+    private static final double[] RADII = {290, 430, 610};
+    private MatchConfig rules;
+    private List<StrategicWaypoint> objectives = List.of();
+    private int objectiveIndex;
+    private double centerX;
+    private double centerY;
+    private double radius;
+    private int direction;
+    private boolean enteredCircuit;
+    private boolean returning;
+    private Waypoint waypoint;
+    private double cruisePower;
+    private double nextShot;
+    private Waypoint openWater;
+    private double openWaterUntil;
+    private boolean backing;
+
+    @Override
+    public String name() {
+        return "Astra 6.2 Carousel";
+    }
+
+    @Override
+    public String shortName() {
+        return "A6";
+    }
+
+    @Override
+    public void onMatchStart(MatchContext context) {
+        rules = context.config();
+        objectives = List.of();
+        objectiveIndex = 0;
+        enteredCircuit = false;
+        returning = false;
+        waypoint = null;
+        nextShot = 0;
+        openWater = null;
+        backing = false;
+    }
+
+    @Override
+    public void setObjectives(List<StrategicWaypoint> route) {
+        objectives = List.copyOf(route);
+        objectiveIndex = 0;
+        enteredCircuit = false;
+        returning = false;
+        waypoint = null;
+    }
+
+    @Override
+    public TorpedoController createTorpedoController() {
+        return new CarouselTorpedo();
+    }
+
+    @Override
+    public void onTick(SubmarineInput input, SubmarineOutput output) {
+        var state = input.self();
+        var pose = state.pose();
+        var p = pose.position();
+        if (waypoint == null || input.tick() % 25 == 0) {
+            if (!leaveShore(input, p)) {
+                pickWaypoint(input, p);
+            }
+        }
+        double dx = waypoint.x() - p.x();
+        double dy = waypoint.y() - p.y();
+        double turn = angle(Math.atan2(dx, dy) - pose.heading());
+        if (backing) {
+            turn = angle(turn + Math.PI);
+        }
+        double rudder = clamp(2 * turn - 5 * state.velocity().angular().z());
+        output.setRudder(state.surgeSpeed() < -0.5 ? -rudder : rudder);
+
+        double heightError = waypoint.z() - p.z();
+        double climb = state.velocity().linear().z();
+        output.setSternPlanes(clamp(0.005 * heightError - 2.7 * pose.pitch() - 0.13 * climb));
+        output.setBallast(Math.clamp(0.5 + 0.03 * heightError - 0.23 * climb, 0, 1));
+        output.setThrottle(cruisePower);
+        output.publishWaypoint(waypoint);
+        String status = returning ? "Return inside" : "Circuit";
+        if (objectiveIndex < objectives.size()) status = "Objective";
+        if (openWater != null) status = "Clear shore";
+        output.setStatus(status);
+
+        if (input.activeSonarCooldownTicks() == 0) {
+            output.activeSonarPing();
+        }
+        double time = input.tick() * input.deltaTimeSeconds();
+        if (state.torpedoesRemaining() > 0 && time >= nextShot) {
+            for (var contact : input.activeSonarReturns()) {
+                if (contact.classification() == SonarContact.Classification.SUBMARINE
+                        && contact.range() < 1200 && Math.abs(angle(contact.bearing() - pose.heading())) < 1.5) {
+                    String lane = CarouselTorpedo.lane(contact.bearing(), contact.estimatedDepth(), p.z());
+                    output.launchTorpedo(new TorpedoLaunchCommand(pose.heading(), pose.pitch(), rules.maxFuseRadius(), lane));
+                    nextShot = time + 12;
+                    break;
+                }
+            }
+        }
+    }
+
+    // If the bow is boxed in, the clearest adjacent water may be behind us.
+    // Keep that choice for several seconds so alternating map samples cannot
+    // make the boat pivot back and forth on the same piece of shoreline.
+    private boolean leaveShore(SubmarineInput input, Vec3 p) {
+        var terrain = input.environment().terrain();
+        double time = input.tick() * input.deltaTimeSeconds();
+        double h = input.self().pose().heading();
+        if (openWater != null && time < openWaterUntil && terrain.elevationAt(p.x(), p.y()) > -65) {
+            waypoint = openWater;
+            return true;
+        }
+        openWater = null;
+        backing = false;
+        double sight = Math.max(80, Math.max(0, input.self().surgeSpeed()) * 16);
+        double shallowest = terrain.elevationAt(p.x(), p.y());
+        for (int i = 1; i <= 4; i++) {
+            double d = sight * i / 4;
+            shallowest = Math.max(shallowest, terrain.elevationAt(p.x() + d * Math.sin(h), p.y() + d * Math.cos(h)));
+        }
+        if (shallowest < -31) return false;
+
+        double best = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < 16; i++) {
+            double a = i * Math.PI / 8;
+            double x = Math.sin(a);
+            double y = Math.cos(a);
+            double score = 0;
+            for (int j = 1; j <= 6; j++) {
+                double px = p.x() + j * 45 * x;
+                double py = p.y() + j * 45 * y;
+                double depth = -terrain.elevationAt(px, py);
+                double edge = rules.battleArea().distanceToBoundary(px, py);
+                score += Math.min(150, Math.min(depth, edge)) / j;
+            }
+            if (score > best) {
+                best = score;
+                openWater = new Waypoint(p.x() + 400 * x, p.y() + 400 * y, -8, true);
+                backing = Math.cos(a - h) < -0.35;
+            }
+        }
+        waypoint = openWater;
+        openWaterUntil = time + 24;
+        cruisePower = backing ? -0.8 : 0.28;
+        return true;
+    }
+    private void pickWaypoint(SubmarineInput input, Vec3 p) {
+        while (objectiveIndex < objectives.size()) {
+            var goal = objectives.get(objectiveIndex);
+            if (Math.hypot(goal.x() - p.x(), goal.y() - p.y()) > goal.arrivalRadius()) {
+                double power = goal.targetSpeed() < 0 ? 0.65 : Math.pow(goal.targetSpeed() / rules.maxSubSpeed(), 2);
+                steerAcrossMap(input, p, goal.x(), goal.y(), goal.preferredDepth(), Math.clamp(power, 0, 1));
+                return;
+            }
+            objectiveIndex++;
+        }
+
+        var arena = rules.battleArea();
+        double margin = arena.distanceToBoundary(p.x(), p.y());
+        double buffer = Math.min(650, arena.distanceToBoundary(0, 0) * 0.20);
+        if (margin < buffer || (returning && margin < 1.5 * buffer)) {
+            returning = true;
+            enteredCircuit = false;
+            steerAcrossMap(input, p, 0, 0, CIRCUIT_DEPTH, 0.48);
+            return;
+        }
+        returning = false;
+        if (!enteredCircuit) {
+            chooseCircuit(input, p);
+            enteredCircuit = true;
+        }
+        double radial = Math.atan2(p.x() - centerX, p.y() - centerY);
+        double ahead = radial + direction * 0.64;
+        double courseHeight = CIRCUIT_DEPTH + 18 * Math.sin(2 * radial);
+        steerAcrossMap(input, p, centerX + radius * Math.sin(ahead),
+                centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER);
+    }
+
+    // Favor a shallow infield, enough clearance to finish a lap, and a short
+    // trip from spawn. Sample both shoulders because the boat cuts corners.
+    private void chooseCircuit(SubmarineInput input, Vec3 p) {
+        var map = input.environment().terrain();
+        double best = Double.NEGATIVE_INFINITY;
+        // Small custom arenas can have no room for a regulation-size loop.
+        centerX = 0;
+        centerY = 0;
+        radius = Math.min(RADII[0], rules.battleArea().distanceToBoundary(0, 0) * 0.30);
+        direction = 1;
+        for (int ix = -5; ix <= 5; ix++) {
+            for (int iy = -5; iy <= 5; iy++) {
+                double cx = p.x() + ix * 350;
+                double cy = p.y() + iy * 350;
+                double infield = map.elevationAt(cx, cy);
+                double fromCenter = Math.hypot(cx - p.x(), cy - p.y());
+                for (double r : RADII) {
+                    // Reserve space for the whole turn before scoring scenery.
+                    double edge = rules.battleArea().distanceToBoundary(cx, cy);
+                    double buffer = Math.min(650, rules.battleArea().distanceToBoundary(0, 0) * 0.20);
+                    if (edge < r + buffer) {
+                        continue;
+                    }
+                    double margin = ringClearance(map, cx, cy, r);
+                    double score = Math.min(110, margin) - 5 * Math.max(0, 65 - margin)
+                            + 1.8 * Math.clamp(infield, -110, 15) - 0.055 * Math.abs(fromCenter - r);
+                    if (score > best) {
+                        best = score;
+                        centerX = cx;
+                        centerY = cy;
+                        radius = r;
+                        double radial = Math.atan2(p.x() - cx, p.y() - cy);
+                        direction = Math.sin(input.self().pose().heading() - radial) >= 0 ? 1 : -1;
+                    }
+                }
+            }
+        }
+    }
+
+    private double ringClearance(TerrainMap map, double cx, double cy, double r) {
+        double margin = 250;
+        for (int j = 0; j < 32; j++) {
+            double theta = j * Math.PI / 16;
+            double dx = Math.sin(theta);
+            double dy = Math.cos(theta);
+            for (int k = -1; k <= 1; k++) {
+                double band = r * 0.9 + k * 100;
+                double x = cx + band * dx;
+                double y = cy + band * dy;
+                margin = Math.min(margin, -map.elevationAt(x, y));
+                margin = Math.min(margin, rules.battleArea().distanceToBoundary(x, y));
+            }
+        }
+        return margin;
+    }
+
+    // Choose the next short map segment. Adjacent headings can get around an island
+    // without forcing the boat to climb to the surface for every intervening ridge.
+    private void steerAcrossMap(SubmarineInput input, Vec3 p, double x, double y, double z, double power) {
+        var map = input.environment().terrain();
+        double direct = Math.atan2(x - p.x(), y - p.y());
+        double distance = Math.min(520, Math.hypot(x - p.x(), y - p.y()));
+        double best = Double.NEGATIVE_INFINITY;
+        double hullFloor = map.elevationAt(p.x(), p.y()) + 20;
+        // The hull continues along its old heading while the rudder takes effect.
+        double h = input.self().pose().heading();
+        for (int j = 1; j <= 4; j++) {
+            double ahead = j * Math.max(12, input.self().surgeSpeed() * 4);
+            hullFloor = Math.max(hullFloor, map.elevationAt(p.x() + ahead * Math.sin(h), p.y() + ahead * Math.cos(h)) + 30);
+        }
+        for (int i = -4; i <= 4; i++) {
+            double direction = direct + i * 0.34;
+            double dx = distance * Math.sin(direction);
+            double dy = distance * Math.cos(direction);
+            double floor = hullFloor;
+            for (int j = 1; j <= 8; j++) {
+                floor = Math.max(floor, map.elevationAt(p.x() + dx * j / 8, p.y() + dy * j / 8) + 20);
+            }
+            double margin = rules.battleArea().distanceToBoundary(p.x() + dx, p.y() + dy);
+            double score = 100 * Math.cos(i * 0.34) - 1.8 * Math.max(0, floor - z)
+                    - 5 * Math.max(0, 120 - margin);
+            if (score > best) {
+                best = score;
+                double depth = Math.min(-8, Math.max(Math.max(z, floor), rules.ratedDepth() + 20));
+                waypoint = new Waypoint(p.x() + dx, p.y() + dy, depth, true);
+            }
+        }
+        cruisePower = power;
+    }
+
+    static double angle(double a) {
+        return Math.IEEEremainder(a, 2 * Math.PI);
+    }
+
+    static double clamp(double value) {
+        return Math.clamp(value, -1, 1);
+    }
+}
