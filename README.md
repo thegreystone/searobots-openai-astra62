@@ -19,3 +19,19 @@ Use JDK 25 and Maven 3.9 or later from this directory.
 | `mvn -Preplay` | Opens the practice replay produced by the tests |
 
 The template supplied the build profiles, CI workflow, service registration convention, and BSD-3-Clause license. Both controller implementations were written independently. Production sources depend only on the SeaRobots API and the JDK.
+
+## Headless results
+
+The first controller lost all eight games on the two-map development series (`6a62`). Fitting the course to the map produced wins against Default and Claude on the same opening map. Shore recovery was tested separately on world `09cadd6668383ae9`: Carousel finished at 1,000 HP against Default after an earlier version spent several minutes grounded.
+
+The table shows the final controller on six fresh maps per opponent, using master seed `62ca11`, alternating spawn sides, league limits, and a 120-minute simulated match limit.
+
+| Opponent | Wins | Losses | Draws |
+| --- | ---: | ---: | ---: |
+| Default | 0 | 3 | 3 |
+| Gemini | 0 | 6 | 0 |
+| Claude | 1 | 3 | 2 |
+| Codex | 0 | 4 | 2 |
+| **Total** | **1** | **16** | **7** |
+
+Carousel had zero forfeits across the 24 games. The win against Claude ended before Carousel fired a torpedo. The committed-lane shots remain a weakness against moving opponents.
