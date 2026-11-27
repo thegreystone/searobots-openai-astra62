@@ -18,6 +18,8 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double CIRCUIT_DEPTH = -30;
     private static final double CIRCUIT_POWER = 0.64;
     private static final double[] RADII = {290, 430, 610};
+    private static final double OPENING_LAP_SECONDS = 150;
+    private static final double SECTOR_SECONDS = 480;
     private MatchConfig rules;
     private List<StrategicWaypoint> objectives = List.of();
     private int objectiveIndex;
@@ -26,6 +28,8 @@ public final class AstraSubmarine implements SubmarineController {
     private double radius;
     private int direction;
     private boolean enteredCircuit;
+    private int nextSector;
+    private double relocateAt;
     private boolean returning;
     private Waypoint waypoint;
     private double cruisePower;
@@ -53,6 +57,8 @@ public final class AstraSubmarine implements SubmarineController {
         returning = false;
         waypoint = null;
         nextShot = 0;
+        nextSector = 0;
+        relocateAt = OPENING_LAP_SECONDS;
         openWater = null;
         backing = false;
     }
@@ -76,6 +82,7 @@ public final class AstraSubmarine implements SubmarineController {
         var state = input.self();
         var pose = state.pose();
         var p = pose.position();
+        handleContacts(input, output);
         if (waypoint == null || input.tick() % 25 == 0) {
             if (!leaveShore(input, p)) {
                 pickWaypoint(input, p);
@@ -100,16 +107,22 @@ public final class AstraSubmarine implements SubmarineController {
         if (objectiveIndex < objectives.size()) status = "Objective";
         if (openWater != null) status = "Clear shore";
         output.setStatus(status);
+    }
 
+    private void handleContacts(SubmarineInput input, SubmarineOutput output) {
+        var state = input.self();
+        var pose = state.pose();
         if (input.activeSonarCooldownTicks() == 0) {
             output.activeSonarPing();
         }
         double time = input.tick() * input.deltaTimeSeconds();
-        if (state.torpedoesRemaining() > 0 && time >= nextShot) {
-            for (var contact : input.activeSonarReturns()) {
-                if (contact.classification() == SonarContact.Classification.SUBMARINE
-                        && contact.range() < 1200 && Math.abs(angle(contact.bearing() - pose.heading())) < 1.5) {
-                    String lane = CarouselTorpedo.lane(contact.bearing(), contact.estimatedDepth(), p.z());
+        for (var contact : input.activeSonarReturns()) {
+            if (contact.classification() == SonarContact.Classification.SUBMARINE
+                    && contact.range() > 0 && contact.range() < 1200) {
+                relocateAt = Math.max(relocateAt, time + OPENING_LAP_SECONDS);
+                if (state.torpedoesRemaining() > 0 && time >= nextShot
+                        && Math.abs(angle(contact.bearing() - pose.heading())) < 1.5) {
+                    String lane = CarouselTorpedo.lane(contact.bearing(), contact.estimatedDepth(), pose.position().z());
                     output.launchTorpedo(new TorpedoLaunchCommand(pose.heading(), pose.pitch(), rules.maxFuseRadius(), lane));
                     nextShot = time + 12;
                     break;
@@ -140,24 +153,30 @@ public final class AstraSubmarine implements SubmarineController {
         if (shallowest < -31) return false;
 
         double best = Double.NEGATIVE_INFINITY;
+        var arena = rules.battleArea();
+        double reach = Math.min(400, arena.distanceToBoundary(0, 0) * 0.5);
         for (int i = 0; i < 16; i++) {
             double a = i * Math.PI / 8;
             double x = Math.sin(a);
             double y = Math.cos(a);
+            double endX = p.x() + reach * x;
+            double endY = p.y() + reach * y;
+            if (!arena.contains(endX, endY)) continue;
             double score = 0;
-            for (int j = 1; j <= 6; j++) {
-                double px = p.x() + j * 45 * x;
-                double py = p.y() + j * 45 * y;
+            for (int j = 1; j <= 8; j++) {
+                double px = p.x() + (j * reach / 8) * x;
+                double py = p.y() + (j * reach / 8) * y;
                 double depth = -terrain.elevationAt(px, py);
                 double edge = rules.battleArea().distanceToBoundary(px, py);
                 score += Math.min(150, Math.min(depth, edge)) / j;
             }
             if (score > best) {
                 best = score;
-                openWater = new Waypoint(p.x() + 400 * x, p.y() + 400 * y, -8, true);
+                openWater = new Waypoint(endX, endY, -8, true);
                 backing = Math.cos(a - h) < -0.35;
             }
         }
+        if (openWater == null) return false;
         waypoint = openWater;
         openWaterUntil = time + 24;
         cruisePower = backing ? -0.8 : 0.28;
@@ -184,8 +203,18 @@ public final class AstraSubmarine implements SubmarineController {
             return;
         }
         returning = false;
-        if (!enteredCircuit) {
-            chooseCircuit(input, p);
+        double time = input.tick() * input.deltaTimeSeconds();
+        if (time >= relocateAt) {
+            // First cross the middle, then visit the four outer sectors in order.
+            // The arena's inradius also fits rectangular custom maps.
+            double sectorRadius = nextSector == 0 ? 0 : arena.distanceToBoundary(0, 0) * 0.52;
+            double a = nextSector * Math.PI / 2;
+            chooseCircuit(input, p, sectorRadius * Math.sin(a), sectorRadius * Math.cos(a));
+            nextSector = nextSector % 4 + 1;
+            relocateAt = time + SECTOR_SECONDS;
+            enteredCircuit = true;
+        } else if (!enteredCircuit) {
+            chooseCircuit(input, p, p.x(), p.y());
             enteredCircuit = true;
         }
         double radial = Math.atan2(p.x() - centerX, p.y() - centerY);
@@ -195,9 +224,9 @@ public final class AstraSubmarine implements SubmarineController {
                 centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER);
     }
 
-    // Favor a shallow infield, enough clearance to finish a lap, and a short
-    // trip from spawn. Sample both shoulders because the boat cuts corners.
-    private void chooseCircuit(SubmarineInput input, Vec3 p) {
+    // Fit a clear loop around a shallow infield near the selected sector.
+    // Sample both shoulders because the boat cuts corners.
+    private void chooseCircuit(SubmarineInput input, Vec3 p, double sectorX, double sectorY) {
         var map = input.environment().terrain();
         double best = Double.NEGATIVE_INFINITY;
         // Small custom arenas can have no room for a regulation-size loop.
@@ -207,10 +236,10 @@ public final class AstraSubmarine implements SubmarineController {
         direction = 1;
         for (int ix = -5; ix <= 5; ix++) {
             for (int iy = -5; iy <= 5; iy++) {
-                double cx = p.x() + ix * 350;
-                double cy = p.y() + iy * 350;
+                double cx = sectorX + ix * 350;
+                double cy = sectorY + iy * 350;
                 double infield = map.elevationAt(cx, cy);
-                double fromCenter = Math.hypot(cx - p.x(), cy - p.y());
+                double fromCenter = Math.hypot(cx - sectorX, cy - sectorY);
                 for (double r : RADII) {
                     // Reserve space for the whole turn before scoring scenery.
                     double edge = rules.battleArea().distanceToBoundary(cx, cy);

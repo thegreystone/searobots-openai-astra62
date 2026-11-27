@@ -73,7 +73,8 @@ class CarouselTest {
         assertEquals(0, output.planes, 0.001);
         assertEquals(1, output.throttle);
     }
-    private record Frame(long tick, SubmarineState self, EnvironmentSnapshot environment) implements SubmarineInput {
+    private record Frame(long tick, SubmarineState self, EnvironmentSnapshot environment,
+            List<SonarContact> activeSonarReturns) implements SubmarineInput {
         public double deltaTimeSeconds() { return 0.02; }
     }
 
@@ -137,7 +138,45 @@ class CarouselTest {
         assertTrue(out.waypoint.y() < 440);
         assertTrue(out.throttle < 0);
     }
+
+    @Test
+    void shoreRecoveryKeepsTheWholeWaypointInsideTheArena() {
+        var map = new TerrainMap(new double[] {-20, -20, -20, -20}, 2, 2, -8000, -8000, 16000);
+        var env = new EnvironmentSnapshot(map, List.of(), new CurrentField(List.of()));
+        var rules = MatchConfig.withDefaults(8);
+        var sub = new AstraSubmarine();
+        sub.onMatchStart(new MatchContext(rules, map, env.thermalLayers(), env.currentField()));
+        var out = new Output();
+        sub.onTick(frame(0, 0, rules.battleArea().distanceToBoundary(0, 0) - 330, env), out);
+        assertEquals("Clear shore", out.status);
+        assertTrue(rules.battleArea().contains(out.waypoint.x(), out.waypoint.y()));
+    }
+
+    @Test
+    void anEmptyOpeningSectorSendsTheNextPatrolTowardTheMiddle() {
+        var map = new TerrainMap(new double[] {-500, -500, -500, -500}, 2, 2, -8000, -8000, 16000);
+        var env = new EnvironmentSnapshot(map, List.of(), new CurrentField(List.of()));
+        var match = new MatchContext(MatchConfig.withDefaults(14), map, env.thermalLayers(), env.currentField());
+        var sub = new AstraSubmarine();
+        sub.onMatchStart(match);
+        var out = new Output();
+        sub.onTick(frame(0, 0, 4500, env), out);
+        var opening = out.waypoint;
+        sub.onTick(frame(7500, 0, 4500, env), out);
+        assertNotEquals(opening, out.waypoint);
+        assertTrue(out.waypoint.y() < 4100);
+        sub.onMatchStart(match);
+        sub.onTick(frame(0, 0, 4500, env), out);
+        assertEquals(opening, out.waypoint);
+
+        var nearby = new SonarContact(0, 12, 500, true, -1, 0, 0, Double.NaN, 1,
+                Double.NaN, -60, SonarContact.Classification.SUBMARINE);
+        var current = frame(7500, 0, 4500, env);
+        sub.onTick(new Frame(current.tick(), current.self(), env, List.of(nearby)), out);
+        assertEquals(opening, out.waypoint, "A contact on the relocation tick keeps the current course");
+    }
+
     private static Frame frame(long tick, double x, double y, EnvironmentSnapshot env) {
-        return new Frame(tick, new SubmarineState(Pose.at(x, y, -70, 0), Velocity.ZERO, 0, 1000, 8), env);
+        return new Frame(tick, new SubmarineState(Pose.at(x, y, -70, 0), Velocity.ZERO, 0, 1000, 8), env, List.of());
     }
 }

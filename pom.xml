@@ -45,7 +45,7 @@
         <replay>target/replays/carousel-vs-default.srl</replay>
         <!-- SPDX license identifier used by the manifest profile -->
         <license>BSD-3-Clause</license>
-        <sub.description>Astra 6.2 Carousel, an arena circuit racer.</sub.description>
+        <sub.description>Terrain-aware circuit patrol that searches new arena sectors after a quiet lap.</sub.description>
     </properties>
 
     <dependencies>
