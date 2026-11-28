@@ -1,6 +1,6 @@
 # Astra 6.2 Carousel
 
-Carousel is a Java 25 entry for SeaRobots 0.1.3. Its sail code is **A6**.
+Carousel is a Java 25 entry for SeaRobots 0.1.4. Its sail code is **A6**.
 
 Carousel starts on a circular course near spawn. After 150 quiet seconds it searches the middle of the arena, then rotates through four outer sectors at eight-minute intervals. A nearby opponent keeps it on the current course for at least another 150 seconds. Assigned waypoints take priority over the circuit.
 
