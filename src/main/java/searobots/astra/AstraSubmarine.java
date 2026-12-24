@@ -18,6 +18,7 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double CIRCUIT_DEPTH = -30;
     private static final double CIRCUIT_POWER = 0.64;
     private static final double[] RADII = {290, 430, 610};
+    private static final int[] CENTER_OFFSETS = {0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5};
     private static final int[] COURSE_OFFSETS = {0, -1, 1, -2, 2, -3, 3, -4, 4};
     private static final double OPENING_LAP_SECONDS = 150;
     private static final double[] RING_X = new double[32];
@@ -267,14 +268,15 @@ public final class AstraSubmarine implements SubmarineController {
     private void chooseCircuit(SubmarineInput input, Vec3 p, double sectorX, double sectorY) {
         var map = input.environment().terrain();
         double best = Double.NEGATIVE_INFINITY;
+        int bestOrder = Integer.MAX_VALUE;
         // Small custom arenas can have no room for a regulation-size loop.
         centerX = 0;
         centerY = 0;
         radius = Math.min(RADII[0], rules.battleArea().distanceToBoundary(0, 0) * 0.30);
         direction = 1;
         double buffer = Math.min(650, rules.battleArea().distanceToBoundary(0, 0) * 0.20);
-        for (int ix = -5; ix <= 5; ix++) {
-            for (int iy = -5; iy <= 5; iy++) {
+        for (int ix : CENTER_OFFSETS) {
+            for (int iy : CENTER_OFFSETS) {
                 double cx = sectorX + ix * 350;
                 double cy = sectorY + iy * 350;
                 double edge = rules.battleArea().distanceToBoundary(cx, cy);
@@ -282,16 +284,21 @@ public final class AstraSubmarine implements SubmarineController {
                 double infield = map.elevationAt(cx, cy);
                 double fromCenter = Math.hypot(cx - sectorX, cy - sectorY);
                 double infieldPenalty = 2 * Math.max(0, infield + 80);
-                for (double r : RADII) {
+                for (int k = 0; k < RADII.length; k++) {
+                    double r = RADII[k];
                     if (edge < r + buffer) continue;
+                    int order = ((ix + 5) * CENTER_OFFSETS.length + iy + 5) * RADII.length + k;
+                    // An earlier cell in the original grid order also wins an exact tie.
+                    double threshold = order < bestOrder ? Math.nextDown(best) : best;
                     double distancePenalty = 0.055 * Math.abs(fromCenter - r);
                     // Even a completely clear ring cannot exceed this score.
-                    if (140 - infieldPenalty - distancePenalty <= best) continue;
-                    double margin = ringClearance(map, cx, cy, r, best, infieldPenalty, distancePenalty);
+                    if (140 - infieldPenalty - distancePenalty <= threshold) continue;
+                    double margin = ringClearance(map, cx, cy, r, threshold, infieldPenalty, distancePenalty);
                     double score = Math.min(140, margin) - 5 * Math.max(0, 80 - margin)
                             - infieldPenalty - distancePenalty;
-                    if (score > best) {
+                    if (score > threshold) {
                         best = score;
+                        bestOrder = order;
                         centerX = cx;
                         centerY = cy;
                         radius = r;
