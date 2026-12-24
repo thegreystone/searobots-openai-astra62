@@ -99,9 +99,7 @@ public final class AstraSubmarine implements SubmarineController {
         var p = pose.position();
         handleContacts(input, output);
         if (waypoint == null || input.tick() % 25 == 0) {
-            if (!leaveShore(input, p)) {
-                pickWaypoint(input, p);
-            }
+            updateWaypoint(input, p);
         }
         double dx = waypoint.x() - p.x();
         double dy = waypoint.y() - p.y();
@@ -146,27 +144,42 @@ public final class AstraSubmarine implements SubmarineController {
         }
     }
 
-    // If the bow is boxed in, the clearest adjacent water may be behind us.
-    // Keep that choice for several seconds so alternating map samples cannot
-    // make the boat pivot back and forth on the same piece of shoreline.
-    private boolean leaveShore(SubmarineInput input, Vec3 p) {
+    private void updateWaypoint(SubmarineInput input, Vec3 p) {
         var terrain = input.environment().terrain();
         double time = input.tick() * input.deltaTimeSeconds();
-        double h = input.self().pose().heading();
-        if (openWater != null && time < openWaterUntil && terrain.elevationAt(p.x(), p.y()) > -65) {
+        double floorHere = terrain.elevationAt(p.x(), p.y());
+        if (openWater != null && time < openWaterUntil && floorHere > -65) {
             waypoint = openWater;
-            return true;
+            return;
         }
         openWater = null;
         backing = false;
-        double sight = Math.max(80, Math.max(0, input.self().surgeSpeed()) * 16);
-        double shallowest = terrain.elevationAt(p.x(), p.y());
-        for (int i = 1; i <= 4; i++) {
-            double d = sight * i / 4;
-            shallowest = Math.max(shallowest, terrain.elevationAt(p.x() + d * Math.sin(h), p.y() + d * Math.cos(h)));
-        }
-        if (shallowest < -31) return false;
+        double heading = input.self().pose().heading();
+        double speed = input.self().surgeSpeed();
+        double shoreStep = Math.max(20, Math.max(0, speed) * 4);
+        double forwardFloor = highestAhead(terrain, p, heading, shoreStep);
+        boolean clear = Math.max(floorHere, forwardFloor) < -31;
+        if (!clear && leaveShore(terrain, p, heading, time)) return;
 
+        // At cruising speed the clearance check and the steering check use the same cells.
+        double hullStep = Math.max(12, speed * 4);
+        if (hullStep != shoreStep) forwardFloor = highestAhead(terrain, p, heading, hullStep);
+        pickWaypoint(input, p, Math.max(floorHere + 20, forwardFloor + 30));
+    }
+
+    private static double highestAhead(TerrainMap terrain, Vec3 p, double heading, double step) {
+        double x = Math.sin(heading);
+        double y = Math.cos(heading);
+        double highest = Double.NEGATIVE_INFINITY;
+        for (int j = 1; j <= 4; j++) {
+            double d = j * step;
+            highest = Math.max(highest, terrain.elevationAt(p.x() + d * x, p.y() + d * y));
+        }
+        return highest;
+    }
+
+    // If the bow is boxed in, keep the selected exit while the boat clears the shore.
+    private boolean leaveShore(TerrainMap terrain, Vec3 p, double h, double time) {
         double best = Double.NEGATIVE_INFINITY;
         var arena = rules.battleArea();
         double reach = Math.min(400, arena.distanceToBoundary(0, 0) * 0.5);
@@ -197,12 +210,12 @@ public final class AstraSubmarine implements SubmarineController {
         cruisePower = backing ? -0.8 : 0.28;
         return true;
     }
-    private void pickWaypoint(SubmarineInput input, Vec3 p) {
+    private void pickWaypoint(SubmarineInput input, Vec3 p, double hullFloor) {
         while (objectiveIndex < objectives.size()) {
             var goal = objectives.get(objectiveIndex);
             if (Math.hypot(goal.x() - p.x(), goal.y() - p.y()) > goal.arrivalRadius()) {
                 double power = goal.targetSpeed() < 0 ? 0.65 : Math.pow(goal.targetSpeed() / rules.maxSubSpeed(), 2);
-                steerAcrossMap(input, p, goal.x(), goal.y(), goal.preferredDepth(), Math.clamp(power, 0, 1));
+                steerAcrossMap(input, p, goal.x(), goal.y(), goal.preferredDepth(), Math.clamp(power, 0, 1), hullFloor);
                 return;
             }
             objectiveIndex++;
@@ -214,7 +227,7 @@ public final class AstraSubmarine implements SubmarineController {
         if (margin < buffer || (returning && margin < 1.5 * buffer)) {
             returning = true;
             enteredCircuit = false;
-            steerAcrossMap(input, p, 0, 0, CIRCUIT_DEPTH, 0.48);
+            steerAcrossMap(input, p, 0, 0, CIRCUIT_DEPTH, 0.48, hullFloor);
             return;
         }
         returning = false;
@@ -239,7 +252,7 @@ public final class AstraSubmarine implements SubmarineController {
         double ahead = radial + direction * 0.64;
         double courseHeight = CIRCUIT_DEPTH + 18 * Math.sin(2 * radial);
         steerAcrossMap(input, p, centerX + radius * Math.sin(ahead),
-                centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER);
+                centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER, hullFloor);
     }
 
     // Favor clear water both on the patrol loop and where turns cut inside it.
@@ -302,18 +315,11 @@ public final class AstraSubmarine implements SubmarineController {
 
     // Choose the next short map segment. Adjacent headings can get around an island
     // without forcing the boat to climb to the surface for every intervening ridge.
-    private void steerAcrossMap(SubmarineInput input, Vec3 p, double x, double y, double z, double power) {
+    private void steerAcrossMap(SubmarineInput input, Vec3 p, double x, double y, double z, double power, double hullFloor) {
         var map = input.environment().terrain();
         double direct = Math.atan2(x - p.x(), y - p.y());
         double distance = Math.min(520, Math.hypot(x - p.x(), y - p.y()));
         double best = Double.NEGATIVE_INFINITY;
-        double hullFloor = map.elevationAt(p.x(), p.y()) + 20;
-        // The hull continues along its old heading while the rudder takes effect.
-        double h = input.self().pose().heading();
-        for (int j = 1; j <= 4; j++) {
-            double ahead = j * Math.max(12, input.self().surgeSpeed() * 4);
-            hullFloor = Math.max(hullFloor, map.elevationAt(p.x() + ahead * Math.sin(h), p.y() + ahead * Math.cos(h)) + 30);
-        }
         int bestOffset = Integer.MIN_VALUE;
         for (int i : COURSE_OFFSETS) {
             double alignment = COURSE_ALIGNMENT[Math.abs(i)];
