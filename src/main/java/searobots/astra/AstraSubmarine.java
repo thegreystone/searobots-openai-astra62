@@ -224,7 +224,7 @@ public final class AstraSubmarine implements SubmarineController {
                 centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER);
     }
 
-    // Fit a clear loop around a shallow infield near the selected sector.
+    // Favor clear water both on the patrol loop and where turns cut inside it.
     // Sample both shoulders because the boat cuts corners.
     private void chooseCircuit(SubmarineInput input, Vec3 p, double sectorX, double sectorY) {
         var map = input.environment().terrain();
@@ -248,8 +248,8 @@ public final class AstraSubmarine implements SubmarineController {
                         continue;
                     }
                     double margin = ringClearance(map, cx, cy, r);
-                    double score = Math.min(110, margin) - 5 * Math.max(0, 65 - margin)
-                            + 1.8 * Math.clamp(infield, -110, 15) - 0.055 * Math.abs(fromCenter - r);
+                    double score = Math.min(140, margin) - 5 * Math.max(0, 80 - margin)
+                            - 2 * Math.max(0, infield + 80) - 0.055 * Math.abs(fromCenter - r);
                     if (score > best) {
                         best = score;
                         centerX = cx;
