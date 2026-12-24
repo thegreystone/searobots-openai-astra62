@@ -23,6 +23,13 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double[] RING_X = new double[32];
     private static final double[] RING_Y = new double[RING_X.length];
     private static final double[] COURSE_ALIGNMENT = new double[5];
+    // Opposite points first, then bisect the unsampled arcs.
+    private static final int[] CLEARANCE_ORDER = {
+            0, 16, 8, 24, 4, 20, 12, 28,
+            2, 18, 10, 26, 6, 22, 14, 30,
+            1, 17, 9, 25, 5, 21, 13, 29,
+            3, 19, 11, 27, 7, 23, 15, 31
+    };
 
     static {
         for (int i = 0; i < RING_X.length; i++) {
@@ -270,16 +277,17 @@ public final class AstraSubmarine implements SubmarineController {
             for (int iy = -5; iy <= 5; iy++) {
                 double cx = sectorX + ix * 350;
                 double cy = sectorY + iy * 350;
+                double edge = rules.battleArea().distanceToBoundary(cx, cy);
+                if (edge < RADII[0] + buffer) continue;
                 double infield = map.elevationAt(cx, cy);
                 double fromCenter = Math.hypot(cx - sectorX, cy - sectorY);
-                double edge = rules.battleArea().distanceToBoundary(cx, cy);
                 double infieldPenalty = 2 * Math.max(0, infield + 80);
                 for (double r : RADII) {
                     if (edge < r + buffer) continue;
                     double distancePenalty = 0.055 * Math.abs(fromCenter - r);
                     // Even a completely clear ring cannot exceed this score.
                     if (140 - infieldPenalty - distancePenalty <= best) continue;
-                    double margin = ringClearance(map, cx, cy, r, best);
+                    double margin = ringClearance(map, cx, cy, r, best, infieldPenalty, distancePenalty);
                     double score = Math.min(140, margin) - 5 * Math.max(0, 80 - margin)
                             - infieldPenalty - distancePenalty;
                     if (score > best) {
@@ -295,9 +303,10 @@ public final class AstraSubmarine implements SubmarineController {
         }
     }
 
-    private double ringClearance(TerrainMap map, double cx, double cy, double r, double bestScore) {
+    private double ringClearance(TerrainMap map, double cx, double cy, double r, double bestScore,
+                                 double infieldPenalty, double distancePenalty) {
         double margin = 250;
-        for (int j = 0; j < RING_X.length; j++) {
+        for (int j : CLEARANCE_ORDER) {
             double dx = RING_X[j];
             double dy = RING_Y[j];
             for (int k = -1; k <= 1; k++) {
@@ -307,8 +316,8 @@ public final class AstraSubmarine implements SubmarineController {
                 margin = Math.min(margin, -map.elevationAt(x, y));
                 margin = Math.min(margin, rules.battleArea().distanceToBoundary(x, y));
             }
-            // The margin only falls with more samples and bounds the final score.
-            if (margin <= bestScore) break;
+            // Even the remaining clear samples cannot remove the fixed penalties.
+            if (margin - infieldPenalty - distancePenalty <= bestScore) break;
         }
         return margin;
     }
@@ -321,10 +330,11 @@ public final class AstraSubmarine implements SubmarineController {
         double distance = Math.min(520, Math.hypot(x - p.x(), y - p.y()));
         double best = Double.NEGATIVE_INFINITY;
         int bestOffset = Integer.MIN_VALUE;
+        double hullPenalty = 1.8 * Math.max(0, hullFloor - z);
         for (int i : COURSE_OFFSETS) {
             double alignment = COURSE_ALIGNMENT[Math.abs(i)];
-            // Terrain and boundary penalties can only lower this score.
-            if (alignment < best) break;
+            // Every candidate includes the clearance penalty at the current position.
+            if (alignment - hullPenalty < best) break;
             double direction = direct + i * 0.34;
             double dx = distance * Math.sin(direction);
             double dy = distance * Math.cos(direction);
