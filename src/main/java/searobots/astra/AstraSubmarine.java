@@ -20,6 +20,21 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double[] RADII = {290, 430, 610};
     private static final int[] COURSE_OFFSETS = {0, -1, 1, -2, 2, -3, 3, -4, 4};
     private static final double OPENING_LAP_SECONDS = 150;
+    private static final double[] RING_X = new double[32];
+    private static final double[] RING_Y = new double[RING_X.length];
+    private static final double[] COURSE_ALIGNMENT = new double[5];
+
+    static {
+        for (int i = 0; i < RING_X.length; i++) {
+            double a = i * Math.PI / 16;
+            RING_X[i] = Math.sin(a);
+            RING_Y[i] = Math.cos(a);
+        }
+        for (int i = 0; i < COURSE_ALIGNMENT.length; i++) {
+            COURSE_ALIGNMENT[i] = 100 * Math.cos(i * 0.34);
+        }
+    }
+
     private MatchConfig rules;
     private List<StrategicWaypoint> objectives = List.of();
     private int objectiveIndex;
@@ -157,8 +172,8 @@ public final class AstraSubmarine implements SubmarineController {
         double reach = Math.min(400, arena.distanceToBoundary(0, 0) * 0.5);
         for (int i = 0; i < 16; i++) {
             double a = i * Math.PI / 8;
-            double x = Math.sin(a);
-            double y = Math.cos(a);
+            double x = RING_X[2 * i];
+            double y = RING_Y[2 * i];
             double endX = p.x() + reach * x;
             double endY = p.y() + reach * y;
             if (!arena.contains(endX, endY)) continue;
@@ -269,10 +284,9 @@ public final class AstraSubmarine implements SubmarineController {
 
     private double ringClearance(TerrainMap map, double cx, double cy, double r, double bestScore) {
         double margin = 250;
-        for (int j = 0; j < 32; j++) {
-            double theta = j * Math.PI / 16;
-            double dx = Math.sin(theta);
-            double dy = Math.cos(theta);
+        for (int j = 0; j < RING_X.length; j++) {
+            double dx = RING_X[j];
+            double dy = RING_Y[j];
             for (int k = -1; k <= 1; k++) {
                 double band = r * 0.9 + k * 100;
                 double x = cx + band * dx;
@@ -302,7 +316,7 @@ public final class AstraSubmarine implements SubmarineController {
         }
         int bestOffset = Integer.MIN_VALUE;
         for (int i : COURSE_OFFSETS) {
-            double alignment = 100 * Math.cos(i * 0.34);
+            double alignment = COURSE_ALIGNMENT[Math.abs(i)];
             // Terrain and boundary penalties can only lower this score.
             if (alignment < best) break;
             double direction = direct + i * 0.34;
