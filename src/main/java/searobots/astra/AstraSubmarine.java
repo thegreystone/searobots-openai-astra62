@@ -18,6 +18,7 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double CIRCUIT_DEPTH = -30;
     private static final double CIRCUIT_POWER = 0.64;
     private static final double[] RADII = {290, 430, 610};
+    private static final int[] COURSE_OFFSETS = {0, -1, 1, -2, 2, -3, 3, -4, 4};
     private static final double OPENING_LAP_SECONDS = 150;
     private MatchConfig rules;
     private List<StrategicWaypoint> objectives = List.of();
@@ -250,7 +251,7 @@ public final class AstraSubmarine implements SubmarineController {
                     double distancePenalty = 0.055 * Math.abs(fromCenter - r);
                     // Even a completely clear ring cannot exceed this score.
                     if (140 - infieldPenalty - distancePenalty <= best) continue;
-                    double margin = ringClearance(map, cx, cy, r);
+                    double margin = ringClearance(map, cx, cy, r, best);
                     double score = Math.min(140, margin) - 5 * Math.max(0, 80 - margin)
                             - infieldPenalty - distancePenalty;
                     if (score > best) {
@@ -266,7 +267,7 @@ public final class AstraSubmarine implements SubmarineController {
         }
     }
 
-    private double ringClearance(TerrainMap map, double cx, double cy, double r) {
+    private double ringClearance(TerrainMap map, double cx, double cy, double r, double bestScore) {
         double margin = 250;
         for (int j = 0; j < 32; j++) {
             double theta = j * Math.PI / 16;
@@ -279,6 +280,8 @@ public final class AstraSubmarine implements SubmarineController {
                 margin = Math.min(margin, -map.elevationAt(x, y));
                 margin = Math.min(margin, rules.battleArea().distanceToBoundary(x, y));
             }
+            // The margin only falls with more samples and bounds the final score.
+            if (margin <= bestScore) break;
         }
         return margin;
     }
@@ -297,7 +300,11 @@ public final class AstraSubmarine implements SubmarineController {
             double ahead = j * Math.max(12, input.self().surgeSpeed() * 4);
             hullFloor = Math.max(hullFloor, map.elevationAt(p.x() + ahead * Math.sin(h), p.y() + ahead * Math.cos(h)) + 30);
         }
-        for (int i = -4; i <= 4; i++) {
+        int bestOffset = Integer.MIN_VALUE;
+        for (int i : COURSE_OFFSETS) {
+            double alignment = 100 * Math.cos(i * 0.34);
+            // Terrain and boundary penalties can only lower this score.
+            if (alignment < best) break;
             double direction = direct + i * 0.34;
             double dx = distance * Math.sin(direction);
             double dy = distance * Math.cos(direction);
@@ -306,10 +313,11 @@ public final class AstraSubmarine implements SubmarineController {
                 floor = Math.max(floor, map.elevationAt(p.x() + dx * j / 8, p.y() + dy * j / 8) + 20);
             }
             double margin = rules.battleArea().distanceToBoundary(p.x() + dx, p.y() + dy);
-            double score = 100 * Math.cos(i * 0.34) - 1.8 * Math.max(0, floor - z)
+            double score = alignment - 1.8 * Math.max(0, floor - z)
                     - 5 * Math.max(0, 120 - margin);
-            if (score > best) {
+            if (score > best || (score == best && i < bestOffset)) {
                 best = score;
+                bestOffset = i;
                 double depth = Math.min(-8, Math.max(Math.max(z, floor), rules.ratedDepth() + 20));
                 waypoint = new Waypoint(p.x() + dx, p.y() + dy, depth, true);
                 if (score == 100) break;
