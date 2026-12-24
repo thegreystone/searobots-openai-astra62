@@ -19,7 +19,6 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double CIRCUIT_POWER = 0.64;
     private static final double[] RADII = {290, 430, 610};
     private static final double OPENING_LAP_SECONDS = 150;
-    private static final double SECTOR_SECONDS = 480;
     private MatchConfig rules;
     private List<StrategicWaypoint> objectives = List.of();
     private int objectiveIndex;
@@ -211,7 +210,10 @@ public final class AstraSubmarine implements SubmarineController {
             double a = nextSector * Math.PI / 2;
             chooseCircuit(input, p, sectorRadius * Math.sin(a), sectorRadius * Math.cos(a));
             nextSector = nextSector % 4 + 1;
-            relocateAt = time + SECTOR_SECONDS;
+            double toLoop = Math.abs(Math.hypot(centerX - p.x(), centerY - p.y()) - radius);
+            double lapDistance = 2 * Math.PI * radius;
+            double travelTime = (toLoop + lapDistance) / Math.max(1, 0.8 * rules.maxSubSpeed());
+            relocateAt = time + Math.clamp(travelTime, 180, 780);
             enteredCircuit = true;
         } else if (!enteredCircuit) {
             chooseCircuit(input, p, p.x(), p.y());
