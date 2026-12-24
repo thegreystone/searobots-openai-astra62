@@ -234,22 +234,23 @@ public final class AstraSubmarine implements SubmarineController {
         centerY = 0;
         radius = Math.min(RADII[0], rules.battleArea().distanceToBoundary(0, 0) * 0.30);
         direction = 1;
+        double buffer = Math.min(650, rules.battleArea().distanceToBoundary(0, 0) * 0.20);
         for (int ix = -5; ix <= 5; ix++) {
             for (int iy = -5; iy <= 5; iy++) {
                 double cx = sectorX + ix * 350;
                 double cy = sectorY + iy * 350;
                 double infield = map.elevationAt(cx, cy);
                 double fromCenter = Math.hypot(cx - sectorX, cy - sectorY);
+                double edge = rules.battleArea().distanceToBoundary(cx, cy);
+                double infieldPenalty = 2 * Math.max(0, infield + 80);
                 for (double r : RADII) {
-                    // Reserve space for the whole turn before scoring scenery.
-                    double edge = rules.battleArea().distanceToBoundary(cx, cy);
-                    double buffer = Math.min(650, rules.battleArea().distanceToBoundary(0, 0) * 0.20);
-                    if (edge < r + buffer) {
-                        continue;
-                    }
+                    if (edge < r + buffer) continue;
+                    double distancePenalty = 0.055 * Math.abs(fromCenter - r);
+                    // Even a completely clear ring cannot exceed this score.
+                    if (140 - infieldPenalty - distancePenalty <= best) continue;
                     double margin = ringClearance(map, cx, cy, r);
                     double score = Math.min(140, margin) - 5 * Math.max(0, 80 - margin)
-                            - 2 * Math.max(0, infield + 80) - 0.055 * Math.abs(fromCenter - r);
+                            - infieldPenalty - distancePenalty;
                     if (score > best) {
                         best = score;
                         centerX = cx;
@@ -309,6 +310,7 @@ public final class AstraSubmarine implements SubmarineController {
                 best = score;
                 double depth = Math.min(-8, Math.max(Math.max(z, floor), rules.ratedDepth() + 20));
                 waypoint = new Waypoint(p.x() + dx, p.y() + dy, depth, true);
+                if (score == 100) break;
             }
         }
         cruisePower = power;
