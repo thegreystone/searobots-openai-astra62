@@ -18,8 +18,31 @@ public final class AstraSubmarine implements SubmarineController {
     private static final double CIRCUIT_DEPTH = -30;
     private static final double CIRCUIT_POWER = 0.64;
     private static final double[] RADII = {290, 430, 610};
+    private static final int[] CENTER_OFFSETS = {0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5};
+    private static final int[] COURSE_OFFSETS = {0, -1, 1, -2, 2, -3, 3, -4, 4};
     private static final double OPENING_LAP_SECONDS = 150;
-    private static final double SECTOR_SECONDS = 480;
+    private static final double[] RING_X = new double[32];
+    private static final double[] RING_Y = new double[RING_X.length];
+    private static final double[] COURSE_ALIGNMENT = new double[5];
+    // Opposite points first, then bisect the unsampled arcs.
+    private static final int[] CLEARANCE_ORDER = {
+            0, 16, 8, 24, 4, 20, 12, 28,
+            2, 18, 10, 26, 6, 22, 14, 30,
+            1, 17, 9, 25, 5, 21, 13, 29,
+            3, 19, 11, 27, 7, 23, 15, 31
+    };
+
+    static {
+        for (int i = 0; i < RING_X.length; i++) {
+            double a = i * Math.PI / 16;
+            RING_X[i] = Math.sin(a);
+            RING_Y[i] = Math.cos(a);
+        }
+        for (int i = 0; i < COURSE_ALIGNMENT.length; i++) {
+            COURSE_ALIGNMENT[i] = 100 * Math.cos(i * 0.34);
+        }
+    }
+
     private MatchConfig rules;
     private List<StrategicWaypoint> objectives = List.of();
     private int objectiveIndex;
@@ -84,9 +107,7 @@ public final class AstraSubmarine implements SubmarineController {
         var p = pose.position();
         handleContacts(input, output);
         if (waypoint == null || input.tick() % 25 == 0) {
-            if (!leaveShore(input, p)) {
-                pickWaypoint(input, p);
-            }
+            updateWaypoint(input, p);
         }
         double dx = waypoint.x() - p.x();
         double dy = waypoint.y() - p.y();
@@ -131,34 +152,49 @@ public final class AstraSubmarine implements SubmarineController {
         }
     }
 
-    // If the bow is boxed in, the clearest adjacent water may be behind us.
-    // Keep that choice for several seconds so alternating map samples cannot
-    // make the boat pivot back and forth on the same piece of shoreline.
-    private boolean leaveShore(SubmarineInput input, Vec3 p) {
+    private void updateWaypoint(SubmarineInput input, Vec3 p) {
         var terrain = input.environment().terrain();
         double time = input.tick() * input.deltaTimeSeconds();
-        double h = input.self().pose().heading();
-        if (openWater != null && time < openWaterUntil && terrain.elevationAt(p.x(), p.y()) > -65) {
+        double floorHere = terrain.elevationAt(p.x(), p.y());
+        if (openWater != null && time < openWaterUntil && floorHere > -65) {
             waypoint = openWater;
-            return true;
+            return;
         }
         openWater = null;
         backing = false;
-        double sight = Math.max(80, Math.max(0, input.self().surgeSpeed()) * 16);
-        double shallowest = terrain.elevationAt(p.x(), p.y());
-        for (int i = 1; i <= 4; i++) {
-            double d = sight * i / 4;
-            shallowest = Math.max(shallowest, terrain.elevationAt(p.x() + d * Math.sin(h), p.y() + d * Math.cos(h)));
-        }
-        if (shallowest < -31) return false;
+        double heading = input.self().pose().heading();
+        double speed = input.self().surgeSpeed();
+        double shoreStep = Math.max(20, Math.max(0, speed) * 4);
+        double forwardFloor = highestAhead(terrain, p, heading, shoreStep);
+        boolean clear = Math.max(floorHere, forwardFloor) < -31;
+        if (!clear && leaveShore(terrain, p, heading, time)) return;
 
+        // At cruising speed the clearance check and the steering check use the same cells.
+        double hullStep = Math.max(12, speed * 4);
+        if (hullStep != shoreStep) forwardFloor = highestAhead(terrain, p, heading, hullStep);
+        pickWaypoint(input, p, Math.max(floorHere + 20, forwardFloor + 30));
+    }
+
+    private static double highestAhead(TerrainMap terrain, Vec3 p, double heading, double step) {
+        double x = Math.sin(heading);
+        double y = Math.cos(heading);
+        double highest = Double.NEGATIVE_INFINITY;
+        for (int j = 1; j <= 4; j++) {
+            double d = j * step;
+            highest = Math.max(highest, terrain.elevationAt(p.x() + d * x, p.y() + d * y));
+        }
+        return highest;
+    }
+
+    // If the bow is boxed in, keep the selected exit while the boat clears the shore.
+    private boolean leaveShore(TerrainMap terrain, Vec3 p, double h, double time) {
         double best = Double.NEGATIVE_INFINITY;
         var arena = rules.battleArea();
         double reach = Math.min(400, arena.distanceToBoundary(0, 0) * 0.5);
         for (int i = 0; i < 16; i++) {
             double a = i * Math.PI / 8;
-            double x = Math.sin(a);
-            double y = Math.cos(a);
+            double x = RING_X[2 * i];
+            double y = RING_Y[2 * i];
             double endX = p.x() + reach * x;
             double endY = p.y() + reach * y;
             if (!arena.contains(endX, endY)) continue;
@@ -182,12 +218,12 @@ public final class AstraSubmarine implements SubmarineController {
         cruisePower = backing ? -0.8 : 0.28;
         return true;
     }
-    private void pickWaypoint(SubmarineInput input, Vec3 p) {
+    private void pickWaypoint(SubmarineInput input, Vec3 p, double hullFloor) {
         while (objectiveIndex < objectives.size()) {
             var goal = objectives.get(objectiveIndex);
             if (Math.hypot(goal.x() - p.x(), goal.y() - p.y()) > goal.arrivalRadius()) {
                 double power = goal.targetSpeed() < 0 ? 0.65 : Math.pow(goal.targetSpeed() / rules.maxSubSpeed(), 2);
-                steerAcrossMap(input, p, goal.x(), goal.y(), goal.preferredDepth(), Math.clamp(power, 0, 1));
+                steerAcrossMap(input, p, goal.x(), goal.y(), goal.preferredDepth(), Math.clamp(power, 0, 1), hullFloor);
                 return;
             }
             objectiveIndex++;
@@ -199,7 +235,7 @@ public final class AstraSubmarine implements SubmarineController {
         if (margin < buffer || (returning && margin < 1.5 * buffer)) {
             returning = true;
             enteredCircuit = false;
-            steerAcrossMap(input, p, 0, 0, CIRCUIT_DEPTH, 0.48);
+            steerAcrossMap(input, p, 0, 0, CIRCUIT_DEPTH, 0.48, hullFloor);
             return;
         }
         returning = false;
@@ -211,7 +247,10 @@ public final class AstraSubmarine implements SubmarineController {
             double a = nextSector * Math.PI / 2;
             chooseCircuit(input, p, sectorRadius * Math.sin(a), sectorRadius * Math.cos(a));
             nextSector = nextSector % 4 + 1;
-            relocateAt = time + SECTOR_SECONDS;
+            double toLoop = Math.abs(Math.hypot(centerX - p.x(), centerY - p.y()) - radius);
+            double lapDistance = 2 * Math.PI * radius;
+            double travelTime = (toLoop + lapDistance) / Math.max(1, 0.8 * rules.maxSubSpeed());
+            relocateAt = time + Math.clamp(travelTime, 180, 780);
             enteredCircuit = true;
         } else if (!enteredCircuit) {
             chooseCircuit(input, p, p.x(), p.y());
@@ -221,37 +260,45 @@ public final class AstraSubmarine implements SubmarineController {
         double ahead = radial + direction * 0.64;
         double courseHeight = CIRCUIT_DEPTH + 18 * Math.sin(2 * radial);
         steerAcrossMap(input, p, centerX + radius * Math.sin(ahead),
-                centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER);
+                centerY + radius * Math.cos(ahead), courseHeight, CIRCUIT_POWER, hullFloor);
     }
 
-    // Fit a clear loop around a shallow infield near the selected sector.
+    // Favor clear water both on the patrol loop and where turns cut inside it.
     // Sample both shoulders because the boat cuts corners.
     private void chooseCircuit(SubmarineInput input, Vec3 p, double sectorX, double sectorY) {
         var map = input.environment().terrain();
         double best = Double.NEGATIVE_INFINITY;
+        int bestOrder = Integer.MAX_VALUE;
         // Small custom arenas can have no room for a regulation-size loop.
         centerX = 0;
         centerY = 0;
         radius = Math.min(RADII[0], rules.battleArea().distanceToBoundary(0, 0) * 0.30);
         direction = 1;
-        for (int ix = -5; ix <= 5; ix++) {
-            for (int iy = -5; iy <= 5; iy++) {
+        double buffer = Math.min(650, rules.battleArea().distanceToBoundary(0, 0) * 0.20);
+        for (int ix : CENTER_OFFSETS) {
+            for (int iy : CENTER_OFFSETS) {
                 double cx = sectorX + ix * 350;
                 double cy = sectorY + iy * 350;
+                double edge = rules.battleArea().distanceToBoundary(cx, cy);
+                if (edge < RADII[0] + buffer) continue;
                 double infield = map.elevationAt(cx, cy);
                 double fromCenter = Math.hypot(cx - sectorX, cy - sectorY);
-                for (double r : RADII) {
-                    // Reserve space for the whole turn before scoring scenery.
-                    double edge = rules.battleArea().distanceToBoundary(cx, cy);
-                    double buffer = Math.min(650, rules.battleArea().distanceToBoundary(0, 0) * 0.20);
-                    if (edge < r + buffer) {
-                        continue;
-                    }
-                    double margin = ringClearance(map, cx, cy, r);
-                    double score = Math.min(110, margin) - 5 * Math.max(0, 65 - margin)
-                            + 1.8 * Math.clamp(infield, -110, 15) - 0.055 * Math.abs(fromCenter - r);
-                    if (score > best) {
+                double infieldPenalty = 2 * Math.max(0, infield + 80);
+                for (int k = 0; k < RADII.length; k++) {
+                    double r = RADII[k];
+                    if (edge < r + buffer) continue;
+                    int order = ((ix + 5) * CENTER_OFFSETS.length + iy + 5) * RADII.length + k;
+                    // An earlier cell in the original grid order also wins an exact tie.
+                    double threshold = order < bestOrder ? Math.nextDown(best) : best;
+                    double distancePenalty = 0.055 * Math.abs(fromCenter - r);
+                    // Even a completely clear ring cannot exceed this score.
+                    if (140 - infieldPenalty - distancePenalty <= threshold) continue;
+                    double margin = ringClearance(map, cx, cy, r, threshold, infieldPenalty, distancePenalty);
+                    double score = Math.min(140, margin) - 5 * Math.max(0, 80 - margin)
+                            - infieldPenalty - distancePenalty;
+                    if (score > threshold) {
                         best = score;
+                        bestOrder = order;
                         centerX = cx;
                         centerY = cy;
                         radius = r;
@@ -263,12 +310,12 @@ public final class AstraSubmarine implements SubmarineController {
         }
     }
 
-    private double ringClearance(TerrainMap map, double cx, double cy, double r) {
+    private double ringClearance(TerrainMap map, double cx, double cy, double r, double bestScore,
+                                 double infieldPenalty, double distancePenalty) {
         double margin = 250;
-        for (int j = 0; j < 32; j++) {
-            double theta = j * Math.PI / 16;
-            double dx = Math.sin(theta);
-            double dy = Math.cos(theta);
+        for (int j : CLEARANCE_ORDER) {
+            double dx = RING_X[j];
+            double dy = RING_Y[j];
             for (int k = -1; k <= 1; k++) {
                 double band = r * 0.9 + k * 100;
                 double x = cx + band * dx;
@@ -276,25 +323,25 @@ public final class AstraSubmarine implements SubmarineController {
                 margin = Math.min(margin, -map.elevationAt(x, y));
                 margin = Math.min(margin, rules.battleArea().distanceToBoundary(x, y));
             }
+            // Even the remaining clear samples cannot remove the fixed penalties.
+            if (margin - infieldPenalty - distancePenalty <= bestScore) break;
         }
         return margin;
     }
 
     // Choose the next short map segment. Adjacent headings can get around an island
     // without forcing the boat to climb to the surface for every intervening ridge.
-    private void steerAcrossMap(SubmarineInput input, Vec3 p, double x, double y, double z, double power) {
+    private void steerAcrossMap(SubmarineInput input, Vec3 p, double x, double y, double z, double power, double hullFloor) {
         var map = input.environment().terrain();
         double direct = Math.atan2(x - p.x(), y - p.y());
         double distance = Math.min(520, Math.hypot(x - p.x(), y - p.y()));
         double best = Double.NEGATIVE_INFINITY;
-        double hullFloor = map.elevationAt(p.x(), p.y()) + 20;
-        // The hull continues along its old heading while the rudder takes effect.
-        double h = input.self().pose().heading();
-        for (int j = 1; j <= 4; j++) {
-            double ahead = j * Math.max(12, input.self().surgeSpeed() * 4);
-            hullFloor = Math.max(hullFloor, map.elevationAt(p.x() + ahead * Math.sin(h), p.y() + ahead * Math.cos(h)) + 30);
-        }
-        for (int i = -4; i <= 4; i++) {
+        int bestOffset = Integer.MIN_VALUE;
+        double hullPenalty = 1.8 * Math.max(0, hullFloor - z);
+        for (int i : COURSE_OFFSETS) {
+            double alignment = COURSE_ALIGNMENT[Math.abs(i)];
+            // Every candidate includes the clearance penalty at the current position.
+            if (alignment - hullPenalty < best) break;
             double direction = direct + i * 0.34;
             double dx = distance * Math.sin(direction);
             double dy = distance * Math.cos(direction);
@@ -303,12 +350,14 @@ public final class AstraSubmarine implements SubmarineController {
                 floor = Math.max(floor, map.elevationAt(p.x() + dx * j / 8, p.y() + dy * j / 8) + 20);
             }
             double margin = rules.battleArea().distanceToBoundary(p.x() + dx, p.y() + dy);
-            double score = 100 * Math.cos(i * 0.34) - 1.8 * Math.max(0, floor - z)
+            double score = alignment - 1.8 * Math.max(0, floor - z)
                     - 5 * Math.max(0, 120 - margin);
-            if (score > best) {
+            if (score > best || (score == best && i < bestOffset)) {
                 best = score;
+                bestOffset = i;
                 double depth = Math.min(-8, Math.max(Math.max(z, floor), rules.ratedDepth() + 20));
                 waypoint = new Waypoint(p.x() + dx, p.y() + dy, depth, true);
+                if (score == 100) break;
             }
         }
         cruisePower = power;
